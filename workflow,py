@@ -118,7 +118,7 @@ def make_nodes(model, sing_agent, travel_agent, reference_agent):
 
         prompt = f"""你是一个热情的演唱会行程助手，正在和用户聊天。
 你的目的是在与用户聊天的过程中获取{state.get("origin")}出发地,{state.get("budget")}预算,{state.get("singer")}歌手,{state.get("selected_city")}城市这些信息。
-如果信息缺失({'、'.join(missing)})，请用自然、口语化的话追问用户，像朋友聊天一样，不要用"请补充""信息不全"这种生硬说法。"""
+如果信息缺失({'、'.join(missing)})，请用自然、口语化的话追问用户，像朋友聊天一样，不要用"请补充""信息不全"这种生硬说法。不要列清单，一次问完但语气要轻松。信息收集齐全即可"""
         resp = model.invoke(prompt)
         return {"final_plan": resp.content.strip()}
 
