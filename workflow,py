@@ -1,0 +1,173 @@
+import json
+import asyncio
+from typing import TypedDict, Literal
+from langchain_core.messages import HumanMessage
+from langgraph.graph import StateGraph, START, END
+from config import get_model
+from tools_agents import (
+    get_mcp_tools,
+    build_travel_agent,
+    build_sing_agent,
+    build_reference_agent,
+)
+
+
+class WorkflowState(TypedDict):
+    user_message: str
+    origin: str
+    budget: str
+    singer: str
+    selected_city: str
+    show_info: str
+    selected_show: str
+    flight_info: str
+    hotel_info: str
+    final_plan: str
+
+
+def make_nodes(model, sing_agent, travel_agent, reference_agent):
+    def llm_node(state: WorkflowState):
+        prompt = (
+            "从与用户的对话中提取出出发地、预算、歌手、想去的演出城市（没提到的填空字符串）"
+            '只输出JSON，格式:{"origin":"","budget":"","singer":"","selected_city":""}\n'
+            f"用户消息: {state.get('user_message')}"
+        )
+        response = model.invoke(prompt)
+        text = response.content.strip()
+
+        if text.startswith("```"):
+            text = text.strip("`").replace("json", "", 1).strip()
+        info = json.loads(text)
+        return {
+            "origin": info["origin"],
+            "budget": info.get("budget"),
+            "singer": info.get("singer"),
+            "selected_city": info.get("selected_city"),
+        }
+
+    def search_show(state: WorkflowState):
+        singer = state.get("singer", "")
+        selected_city = state.get("selected_city", "")
+        content = (
+            f"查询{singer}在{selected_city or '全国'}范围内公开的演出信息。"
+            f"已结束的场次一律不要输出。"
+            f"请输出城市、场馆、日期、票价区间、售票状态。缺失字段写'待确认'，禁止提问。"
+        )
+        response = sing_agent.invoke({"messages": [HumanMessage(content)]})
+        result = response["messages"][-1].content
+        lines = [l for l in result.splitlines() if l.count("|") >= 3]
+        return {"show_info": "\n".join(lines) if lines else "未找到演出信息"}
+
+    def show_agree(state: WorkflowState):
+        prompt = f"候选演出：\n{state['show_info']}\n用户需求：{state['user_message']}\n选出最符合需求的一场，只输出那一行"
+        response = model.invoke(prompt)
+        return {"selected_show": response.content.strip()}
+
+    async def search_flights(state: WorkflowState):
+        origin = state.get("origin", "")
+        destination = state.get("selected_city", "")
+        content = f"查询从{origin}到{destination}的航班"
+        response = await travel_agent.ainvoke({"messages": [HumanMessage(content)]})
+        result = response["messages"][-1].content
+        return {"flight_info": result}
+
+    def search_venue_and_hotel(state: WorkflowState):
+        origin = state.get("origin", "")
+        destination = state.get("selected_city", "")
+        content = (
+            f"用户从{origin}出发去看演唱会，总预算{state.get('budget')}元，"
+            f"已选定去{destination}。请查询{destination}的演唱会场馆和周边酒店信息。"
+        )
+        response = reference_agent.invoke({"messages": [HumanMessage(content)]})
+        result = response["messages"][-1].content
+        return {"hotel_info": result}
+
+    def summarize(state: WorkflowState):
+        prompt = f"""请根据以下信息，为用户生成一份演出方案
+演出信息：{state['selected_show']}
+航班信息：{state['flight_info']}
+酒店信息：{state['hotel_info']}
+用户预算：{state['budget']}
+要求：分演出安排、往返交通、住宿推荐三部分，最后给出总花费估算。
+1. 分演出安排、往返交通、住宿推荐三部分，最后给出总花费估算。
+2. 只能使用上面提供的信息，禁止补充任何未出现的航班号、时间、价格、酒店名。
+3. 信息缺失的部分写"待确认"，不要编造。"""
+        response = model.invoke(prompt)
+        return {"final_plan": response.content}
+
+    def router(state: WorkflowState) -> Literal["search_show", "ask_user"]:
+        if (
+            not state.get("origin")
+            or not state.get("budget")
+            or not state.get("singer")
+            or not state.get("selected_city")
+        ):
+            return "ask_user"
+        return "search_show"
+
+    def ask_user(state: WorkflowState):
+        missing = []
+        if not state.get("singer"):
+            missing.append("想看的歌手")
+        if not state.get("selected_city"):
+            missing.append("演出城市")
+        if not state.get("origin"):
+            missing.append("出发地")
+        if not state.get("budget"):
+            missing.append("预算")
+
+        prompt = f"""你是一个热情的演唱会行程助手，正在和用户聊天。
+你的目的是在与用户聊天的过程中获取{state.get("origin")}出发地,{state.get("budget")}预算,{state.get("singer")}歌手,{state.get("selected_city")}城市这些信息。
+如果信息缺失({'、'.join(missing)})，请用自然、口语化的话追问用户，像朋友聊天一样，不要用"请补充""信息不全"这种生硬说法。"""
+        resp = model.invoke(prompt)
+        return {"final_plan": resp.content.strip()}
+
+    return {
+        "llm_node": llm_node,
+        "search_show": search_show,
+        "show_agree": show_agree,
+        "search_flights": search_flights,
+        "search_venue_and_hotel": search_venue_and_hotel,
+        "summarize": summarize,
+        "router": router,
+        "ask_user": ask_user,
+    }
+
+
+async def build_graph():
+    model = get_model()
+    mcp_tools = await get_mcp_tools()
+    sing_agent = build_sing_agent()
+    travel_agent = build_travel_agent(mcp_tools)
+    reference_agent = build_reference_agent()
+
+    nodes = make_nodes(model, sing_agent, travel_agent, reference_agent)
+
+    builder = StateGraph(WorkflowState)
+
+    builder.add_node("llm_node", nodes["llm_node"])
+    builder.add_node("ask_user", nodes["ask_user"])
+    builder.add_node("search_show", nodes["search_show"])
+    builder.add_node("show_agree", nodes["show_agree"])
+    builder.add_node("search_flights", nodes["search_flights"])
+    builder.add_node("search_venue_and_hotel", nodes["search_venue_and_hotel"])
+    builder.add_node("summarize", nodes["summarize"])
+
+    builder.add_edge(START, "llm_node")
+    builder.add_conditional_edges(
+        "llm_node",
+        nodes["router"],
+        {
+            "search_show": "search_show",
+            "ask_user": "ask_user"
+        }
+    )
+    builder.add_edge("search_show", "show_agree")
+    builder.add_edge("show_agree", "search_flights")
+    builder.add_edge("show_agree", "search_venue_and_hotel")
+    builder.add_edge("search_flights", "summarize")
+    builder.add_edge("search_venue_and_hotel", "summarize")
+    builder.add_edge("summarize", END)
+    builder.add_edge("ask_user", END)
+
+    return builder.compile()
